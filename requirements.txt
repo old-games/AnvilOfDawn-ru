@@ -1,0 +1,3 @@
+openpyxl>=3.1
+pillow>=10
+# capstone — только для дизассемблера (python tools/le.py ANVIL.EXE dis …), сборке не нужен

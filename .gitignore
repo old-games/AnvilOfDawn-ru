@@ -1,0 +1,11 @@
+# игра и всё, что из неё получается, — не в git (авторские права)
+/game/
+/build/
+/translation/
+/out/
+/sp/
+/original/
+*.zip
+.venv/
+__pycache__/
+.DS_Store

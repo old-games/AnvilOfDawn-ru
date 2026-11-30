@@ -1,0 +1,176 @@
+# Сборка русской Anvil of Dawn из «Системы Переводчик» (СП) для тестеров.
+#
+# Архив проекта — из СП по токену выгрузки (только если изменился: ETag), оригинал игры — с файлового сервера
+# сборок (SFTPGo); оба пути — из manifest.json (project.build, задаются в СП: настройки проекта → «Выгрузка для
+# сборки» → «Файлы сборки»). Сборка уходит обратно на файловый сервер как AnvilOfDawn_build_<месяц><год>.zip
+# (по Москве, AnvilOfDawn_build_nov2026.zip; в течение месяца перезаписывается — последняя сборка каждого месяца
+# остаётся для истории, как в BaK и UltimaVI-ru); отчёт — на странице сводки прогона. См. tools/build_sp.py.
+#
+# Секреты: OG_TRANSLATE_TOKEN (токен выгрузки СП, «С графикой»), SFTPGO_URL (без /api/v2), SFTPGO_API_KEY (ключ
+# пользователя сборок). Переменная: OG_PROJECT_ID.
+name: Build from SP
+
+on:
+  schedule:
+    - cron: "0 2 */4 * *" # раз в 4 дня (1, 5, 9… числа), 05:00 по Москве (02:00 UTC)
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "tools/**"
+      - "data/fonts/**"
+      - "requirements.txt"
+      - ".github/workflows/build.yml"
+
+concurrency:
+  group: build-from-sp
+  cancel-in-progress: false
+
+env:
+  SP_URL: https://translate.old-games.ru
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # последний архив и его ETag: прогон по расписанию без изменений останавливается,
+      # ручной прогон и push собирают из сохранённого архива
+      - uses: actions/cache@v4
+        with:
+          path: sp
+          key: sp-export-${{ github.run_id }}
+          restore-keys: sp-export-
+
+      - name: Download the SP export
+        id: export
+        env:
+          OG_TRANSLATE_TOKEN: ${{ secrets.OG_TRANSLATE_TOKEN }}
+          PROJECT: ${{ vars.OG_PROJECT_ID }}
+        run: |
+          set -eu
+          : "${OG_TRANSLATE_TOKEN:?no secret OG_TRANSLATE_TOKEN}"
+          : "${PROJECT:?no variable OG_PROJECT_ID}"
+          mkdir -p sp
+          url="$SP_URL/v1/export/projects/$PROJECT.zip"
+          for attempt in 1 2 3; do
+            set -- -sS -o sp/new.zip -D sp/headers -w '%{http_code}' \
+              -H "Authorization: Bearer $OG_TRANSLATE_TOKEN"
+            if [ -f sp/etag ] && [ -f sp/project.zip ]; then
+              set -- "$@" -H "If-None-Match: $(cat sp/etag)"
+            fi
+            code=$(curl "$@" "$url")
+            case $code in
+              200)
+                unzip -tq sp/new.zip >/dev/null || { echo "::error::the SP export is broken"; exit 1; }
+                mv sp/new.zip sp/project.zip
+                grep -i '^etag:' sp/headers | cut -d' ' -f2- | tr -d '\r' > sp/etag
+                echo "changed=true" >> "$GITHUB_OUTPUT"
+                echo "SP export downloaded"
+                exit 0 ;;
+              304)
+                rm -f sp/new.zip
+                echo "changed=false" >> "$GITHUB_OUTPUT"
+                echo "SP export not changed"
+                exit 0 ;;
+              429)
+                wait=$(grep -i '^retry-after:' sp/headers | tr -dc '0-9')
+                echo "429, retry in ${wait:-10} s"
+                sleep "${wait:-10}" ;;
+              *)
+                echo "::error::SP export: HTTP $code $(head -c 300 sp/new.zip 2>/dev/null)"
+                exit 1 ;;
+            esac
+          done
+          exit 1
+
+      - name: Decide
+        id: go
+        run: |
+          if [ "${{ steps.export.outputs.changed }}" = "true" ] || [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Перевод не менялся с прошлой сборки" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Build paths from manifest.json
+        id: paths
+        if: steps.go.outputs.build == 'true'
+        run: |
+          set -eu
+          unzip -p sp/project.zip manifest.json > sp/manifest.json
+          dir=$(jq -r '.project.build.originalDir // empty' sp/manifest.json)
+          file=$(jq -r '.project.build.originalFile // empty' sp/manifest.json)
+          builds=$(jq -r '.project.build.buildsDir // empty' sp/manifest.json)
+          if [ -z "$file" ] || [ -z "$builds" ]; then
+            echo "::error::set the build files in SP: project settings -> Выгрузка для сборки -> Файлы сборки"
+            exit 1
+          fi
+          echo "original=${dir%/}/$file" >> "$GITHUB_OUTPUT"
+          echo "original_name=$file" >> "$GITHUB_OUTPUT"
+          echo "builds=${builds%/}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the original game
+        if: steps.go.outputs.build == 'true'
+        env:
+          SFTPGO_URL: ${{ secrets.SFTPGO_URL }}
+          SFTPGO_API_KEY: ${{ secrets.SFTPGO_API_KEY }}
+          ORIGINAL: ${{ steps.paths.outputs.original }}
+          NAME: ${{ steps.paths.outputs.original_name }}
+        run: |
+          set -eu
+          # под своим именем: оно попадает в отчёт
+          mkdir -p original
+          curl -fsSL -G -H "X-SFTPGO-API-KEY: $SFTPGO_API_KEY" --data-urlencode "path=$ORIGINAL" \
+            -o "original/$NAME" "${SFTPGO_URL%/}/api/v2/user/files"
+          unzip -tq "original/$NAME" >/dev/null
+          echo "original: $ORIGINAL ($(sha256sum "original/$NAME" | cut -c1-16)…)"
+
+      - uses: actions/setup-python@v5
+        if: steps.go.outputs.build == 'true'
+        with:
+          python-version: "3.13"
+
+      - name: Install the tools
+        if: steps.go.outputs.build == 'true'
+        run: python -m pip install -r requirements.txt
+
+      - name: Build
+        id: build
+        if: steps.go.outputs.build == 'true'
+        env:
+          NAME: ${{ steps.paths.outputs.original_name }}
+        run: |
+          mkdir -p out
+          set +e
+          python -I tools/build_sp.py sp/project.zip "original/$NAME" out/anvil-ru.zip \
+            --report out/anvil-ru.md --revision "${GITHUB_SHA::7}" --sp-url "$SP_URL"
+          code=$?
+          set -e
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          if [ -f out/anvil-ru.md ]; then cat out/anvil-ru.md >> "$GITHUB_STEP_SUMMARY"; fi
+          case $code in
+            0) ;;
+            2) echo "::warning::built with translation errors, see the report" ;;
+            *) echo "::error::the build failed, see the report"; exit 1 ;;
+          esac
+
+      - name: Upload to the file server
+        if: steps.go.outputs.build == 'true' && steps.build.outputs.code != '1'
+        env:
+          SFTPGO_URL: ${{ secrets.SFTPGO_URL }}
+          SFTPGO_API_KEY: ${{ secrets.SFTPGO_API_KEY }}
+          BUILDS: ${{ steps.paths.outputs.builds }}
+        run: |
+          set -eu
+          upload() {
+            path=$(jq -rn --arg p "$BUILDS/$2" '$p | @uri')
+            curl -fsS -o /dev/null -X POST -H "X-SFTPGO-API-KEY: $SFTPGO_API_KEY" -H "Content-Type: $3" \
+              --data-binary "@$1" "${SFTPGO_URL%/}/api/v2/user/files/upload?path=$path&mkdir_parents=true"
+            echo "uploaded $BUILDS/$2"
+          }
+          # для истории: последняя сборка каждого месяца (AnvilOfDawn_build_nov2026.zip)
+          month=$(TZ=Europe/Moscow LC_ALL=C date +%b%Y | tr '[:upper:]' '[:lower:]')
+          upload out/anvil-ru.zip "AnvilOfDawn_build_$month.zip" application/zip
